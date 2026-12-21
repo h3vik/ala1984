@@ -29,7 +29,7 @@ ESTIMATED_RPD_LIMIT = 14400
 GROQ_BASE_URL = "https://api." + "groq.com" + "/openai/v1"
 
 # Слова в ID моделей, которые НЕ подходят для текстовой модерации
-_EXCLUDED_MODEL_KEYWORDS = ("whisper", "guard", "tts", "vision", "embed", "audio")
+_EXCLUDED_MODEL_KEYWORDS = ("whisper", "guard", "tts", "vision", "embed", "audio", "orpheus")
 
 class ViolationIncident(BaseModel):
     """Один конфликт или эпизод нарушения, объединяющий серию сообщений и всех участников."""
