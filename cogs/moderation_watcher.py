@@ -24,11 +24,13 @@ _FIELD_LIMIT = 1024
 _CONTEXT_LINE_LIMIT = 450
 _RECIDIVISM_WINDOW_SEC = 1800
 
+
 def _clip(text: str, limit: int) -> str:
     cleaned = text.strip()
     if len(cleaned) <= limit:
         return cleaned or "—"
     return cleaned[: limit - 1] + "…"
+
 
 def _is_ignored_channel(channel: discord.abc.Messageable) -> bool:
     channel_id = getattr(channel, "id", None)
@@ -36,6 +38,7 @@ def _is_ignored_channel(channel: discord.abc.Messageable) -> bool:
         return True
     parent_id = getattr(channel, "parent_id", None)
     return parent_id in config.IGNORED_CHANNEL_IDS
+
 
 def _is_ignored_member(author: discord.abc.User) -> bool:
     if not isinstance(author, discord.Member):
@@ -46,13 +49,16 @@ def _is_ignored_member(author: discord.abc.User) -> bool:
         return True
     return False
 
+
 def _is_mod_admin(user: discord.abc.User) -> bool:
     if user.id in config.MOD_USER_IDS:
         return True
     return isinstance(user, discord.Member) and user.guild_permissions.administrator
 
+
 def _is_bot_command(text: str) -> bool:
     return len(text) > 1 and text[0] in config.COMMAND_PREFIXES and text[1].isalpha()
+
 
 class AlertControlView(discord.ui.View):
     """Постоянные кнопки управления уведомлениями под карточками отчётов."""
@@ -109,11 +115,13 @@ class AlertControlView(discord.ui.View):
         )
         await interaction.response.send_message(msg, ephemeral=True)
 
+
 @dataclass(frozen=True, slots=True)
 class PastOffense:
     timestamp: float
     rule: str
     report_jump_url: str
+
 
 @dataclass
 class ChannelBuffer:
@@ -124,6 +132,7 @@ class ChannelBuffer:
     first_pending_ts: float = 0.0
     last_alert_ts: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
 
 class ModerationWatcher(commands.Cog):
     """Предфильтр сообщений, пакетный буфер контекста, память рецидивов и репорты в мод-канал."""
@@ -138,7 +147,6 @@ class ModerationWatcher(commands.Cog):
         self.flush_batches_task.start()
 
     async def cog_load(self) -> None:
-        # Регистрируем постоянные кнопки, чтобы они работали даже после перезапуска бота
         self.bot.add_view(AlertControlView())
 
     async def cog_unload(self) -> None:
@@ -298,10 +306,10 @@ class ModerationWatcher(commands.Cog):
                     involved_series.append(all_msgs_map[clean_id])
                     seen_ids.add(clean_id)
 
+            # Если указанные ID уже отрепорчены или не найдены — не подставляем невиновных из пачки
             if not involved_series:
-                involved_series = [m for m in new_ctx_msgs if str(m.message_id) not in reported_set]
-                if not involved_series:
-                    continue
+                logger.info("Пропуск инцидента: указанные сообщения уже были отрепорчены или не найдены.")
+                continue
 
             should_ping = incident.confidence >= config.PING_THRESHOLD
             is_critical = any(
@@ -344,7 +352,6 @@ class ModerationWatcher(commands.Cog):
         incident: ViolationIncident,
         with_ping: bool = True,
     ) -> None:
-        # Если уведомления полностью выключены — не отправляем карточку в канал
         if config.ALERTS_MODE == "off":
             logger.info("Отчёт пропущен: уведомления выключены (ALERTS_MODE=off).")
             return
@@ -523,7 +530,7 @@ class ModerationWatcher(commands.Cog):
         else:
             config.set_alerts_mode(val)
             labels = {
-                "all": "🔔 Режим уведомлений: **Включено всё** (тихие логи от 3 баллов + пинги от 7 баллов).",
+                "all": "🔔 Режим уведомлений: **Включено всё** (тихие логи от 3 баллов + пинги от 8 баллов).",
                 "silent": "🔕 Режим уведомлений: **Тихий режим** (все отчёты приходят без пингов).",
                 "off": "⏸️ Режим уведомлений: **Полностью выключены** (бот продолжает следить за чатом, но не шлёт карточки в канал).",
             }
@@ -625,6 +632,7 @@ class ModerationWatcher(commands.Cog):
             "Правила перечитаны из `rules.txt`. Новые проверки уже используют этот текст.",
             ephemeral=True,
         )
+
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(ModerationWatcher(bot))
