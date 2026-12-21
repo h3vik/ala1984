@@ -1,4 +1,4 @@
-"""Асинхронный пакетный разбор сообщений через Groq API с ротацией ключей и учётом лимитов."""
+"""Асинхронный пакетный разбор сообщений через Groq API с автоподбором моделей и ротацией ключей."""
 
 from __future__ import annotations
 
@@ -23,11 +23,13 @@ _MAX_CONCURRENT_REQUESTS = 3
 _RATE_LIMIT_PAUSE_SECONDS = 20.0
 _REQUEST_TIMEOUT_SEC = 20.0
 
-# Ориентировочные лимиты бесплатного тарифа Groq (для отображения в /api_limits)
 ESTIMATED_RPM_LIMIT = 30
 ESTIMATED_RPD_LIMIT = 14400
 
 GROQ_BASE_URL = "https://api." + "groq.com" + "/openai/v1"
+
+# Слова в ID моделей, которые НЕ подходят для текстовой модерации
+_EXCLUDED_MODEL_KEYWORDS = ("whisper", "guard", "tts", "vision", "embed", "audio")
 
 class ViolationIncident(BaseModel):
     """Один конфликт или эпизод нарушения, объединяющий серию сообщений и всех участников."""
@@ -121,8 +123,19 @@ def _parse_json_response(raw_text: str) -> list[ViolationIncident]:
     data = json.loads(text)
     return BatchModResponse.model_validate(data).incidents
 
+def _model_priority(model_id: str) -> int:
+    """Чем меньше число, тем выше приоритет модели для модерации."""
+    low = model_id.lower()
+    if any(k in low for k in ("70b", "72b", "maverick", "r1", "32b")):
+        return 1
+    if any(k in low for k in ("qwen", "llama-4", "scout", "gemma", "gpt-oss")):
+        return 2
+    if any(k in low for k in ("8b", "instant", "mini")):
+        return 3
+    return 4
+
 class AIModerator:
-    """Управляет пулом клиентов Groq, ротацией ключей и подсчётом расхода лимитов."""
+    """Управляет пулом клиентов Groq, автоподбором моделей и подсчётом расхода лимитов."""
 
     def __init__(self, api_keys: Sequence[str], proxy_url: str | None) -> None:
         if proxy_url:
@@ -135,9 +148,28 @@ class AIModerator:
             for key in api_keys
         ]
         self._current_key_idx: int = 0
+        self._active_models: list[str] = list(getattr(config, "GROQ_MODELS", []))
+        self._models_discovered: bool = False
         self._semaphore = asyncio.Semaphore(_MAX_CONCURRENT_REQUESTS)
         self._backoff_until = 0.0
         logger.info("Загружено API-ключей Groq: %s", len(self._clients))
+
+    async def _discover_models(self, client: AsyncOpenAI) -> None:
+        """Запрашивает список актуальных моделей из аккаунта Groq."""
+        try:
+            models_page = await client.models.list()
+            found = [
+                m.id
+                for m in models_page.data
+                if m.id and not any(bad in m.id.lower() for bad in _EXCLUDED_MODEL_KEYWORDS)
+            ]
+            if found:
+                found.sort(key=_model_priority)
+                self._active_models = found[:5]
+                self._models_discovered = True
+                logger.info("Актуальные модели Groq получены автоматически: %s", self._active_models)
+        except Exception:
+            logger.exception("Не удалось получить список моделей Groq через /models")
 
     def get_usage_report(self) -> dict:
         now = time.monotonic()
@@ -145,7 +177,7 @@ class AIModerator:
         return {
             "active_key_index": self._current_key_idx,
             "backoff_seconds_left": round(backoff_left, 1),
-            "models": config.GROQ_MODELS,
+            "models": self._active_models or ["(ожидание первого запроса)"],
             "est_rpm_limit": ESTIMATED_RPM_LIMIT,
             "est_rpd_limit": ESTIMATED_RPD_LIMIT,
             "keys": [
@@ -185,6 +217,9 @@ class AIModerator:
             logger.error("SYSTEM_PROMPT пуст. Вызовите config.load_rules() перед анализом.")
             return []
 
+        if not self._models_discovered:
+            await self._discover_models(self._clients[self._current_key_idx])
+
         user_prompt = (
             f"ID КАНАЛА: {channel_id}\n\n"
             "КОНТЕКСТ (недавние реплики в канале):\n"
@@ -204,7 +239,7 @@ class AIModerator:
 
             key_all_models_limited = False
 
-            for model_name in config.GROQ_MODELS:
+            for model_name in list(self._active_models):
                 try:
                     async with self._semaphore:
                         stat.record_request()
@@ -240,10 +275,12 @@ class AIModerator:
                     status = getattr(exc, "status_code", None)
                     if status in (404, 500, 502, 503, 504):
                         logger.warning(
-                            "Модель %s временно недоступна (код %s), переключаюсь на следующую...",
+                            "Модель %s недоступна (код %s), переключаюсь на следующую...",
                             model_name,
                             status,
                         )
+                        if status == 404 and not self._models_discovered:
+                            await self._discover_models(client)
                         continue
                     if status in (401, 403):
                         stat.is_invalid = True
