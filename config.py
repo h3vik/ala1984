@@ -14,6 +14,7 @@ SETTINGS_PATH = BASE_DIR / "settings.json"
 
 load_dotenv(BASE_DIR / ".env")
 
+
 def _require_env(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
@@ -23,6 +24,7 @@ def _require_env(name: str) -> str:
         )
     return value
 
+
 def _parse_int(name: str, raw: str) -> int:
     try:
         return int(raw.strip())
@@ -31,11 +33,13 @@ def _parse_int(name: str, raw: str) -> int:
             f"{name} должен быть целым числом Discord ID, получено: {raw!r}"
         ) from exc
 
+
 def _parse_id_list(name: str, raw: str) -> list[int]:
     parts = [part.strip() for part in raw.split(",") if part.strip()]
     if not parts:
         raise RuntimeError(f"{name} должен содержать хотя бы один Discord ID.")
     return [_parse_int(name, part) for part in parts]
+
 
 DISCORD_TOKEN: str = _require_env("DISCORD_TOKEN")
 
@@ -53,6 +57,7 @@ MOD_USER_IDS: list[int] = _parse_id_list("MOD_USER_IDS", _require_env("MOD_USER_
 _proxy_raw = os.getenv("PROXY_URL", "").strip()
 PROXY_URL: str | None = _proxy_raw or None
 
+
 def _read_settings() -> dict:
     if SETTINGS_PATH.is_file():
         try:
@@ -63,6 +68,7 @@ def _read_settings() -> dict:
             pass
     return {}
 
+
 def _save_settings() -> None:
     data = {
         "mod_channel_id": MOD_CHANNEL_ID,
@@ -70,6 +76,7 @@ def _save_settings() -> None:
         "muted_user_ids": sorted(MUTED_USER_IDS),
     }
     SETTINGS_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
 
 _saved = _read_settings()
 
@@ -103,6 +110,7 @@ ALLOWED_INVITE_CHANNEL_IDS: set[int] = {
     # Впиши сюда ID разрешённых каналов через запятую, если понадобятся:
 }
 
+
 def set_mod_channel_id(new_channel_id: int) -> None:
     global MOD_CHANNEL_ID
     IGNORED_CHANNEL_IDS.discard(MOD_CHANNEL_ID)
@@ -110,11 +118,13 @@ def set_mod_channel_id(new_channel_id: int) -> None:
     IGNORED_CHANNEL_IDS.add(new_channel_id)
     _save_settings()
 
+
 def set_alerts_mode(new_mode: str) -> None:
     global ALERTS_MODE
     if new_mode in ("all", "silent", "off"):
         ALERTS_MODE = new_mode
         _save_settings()
+
 
 def toggle_user_mute(user_id: int) -> bool:
     """Переключает личный мут пингов для модератора. Возвращает True, если пинги теперь отключены."""
@@ -127,6 +137,7 @@ def toggle_user_mute(user_id: int) -> bool:
     _save_settings()
     return is_muted
 
+
 # --- Настройки фильтрации и экономии лимитов Groq API ---
 MIN_MESSAGE_LENGTH: int = 3
 COMMAND_PREFIXES: tuple[str, ...] = ("!", "?", ".", "-", "$", "%", "&")
@@ -135,8 +146,8 @@ BATCH_TIMEOUT_SEC: int = 25
 CONTEXT_HISTORY_SIZE: int = 10
 
 # Двухуровневая система уведомлений:
-LOG_ONLY_THRESHOLD: int = 3          # От 3 до 6 баллов: тихий отчёт в мод-канал БЕЗ пинга
-PING_THRESHOLD: int = 7              # От 7 баллов и выше: громкий отчёт С ПИНГОМ модераторов
+LOG_ONLY_THRESHOLD: int = 3          # От 3 до 7 баллов: тихий отчёт в мод-канал БЕЗ пинга
+PING_THRESHOLD: int = 8              # От 8 баллов и выше: громкий отчёт С ПИНГОМ модераторов
 ALERT_COOLDOWN_SEC: int = 45
 
 GROQ_MODELS: list[str] = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
@@ -145,16 +156,18 @@ _PROMPT_TEMPLATE = """\
 Ты — помощник модерации Discord. Ты не наказываешь участников и ничего не удаляешь.
 Проверяй блок «НОВЫЕ СООБЩЕНИЯ», опираясь на «КОНТЕКСТ», «ID КАНАЛА» и ПРАВИЛА СЕРВЕРА.
 
-Жёсткие правила анализа:
-- Главный приоритет — пресекать конфликты в зародыше (особенно политику, агрессию, рейджбайт, пассивную агрессию и неосознанные провокации).
-- Обращай внимание на пометки [в ответ на @Ник: "..."] — если участник прицельно подкалывает, обесценивает или задевает другого человека, фиксируй это!
-- Если в диалоге участвуют несколько человек (спор, перепалка, взаимные подколы) — НЕ ограничивайся одним человеком! Обязательно перечисли ВСЕХ участников (кто начал провокацию, кто подхватил) и включи в involved_message_ids ВСЕ их подозрительные сообщения.
+Жёсткие правила анализа и калибровка баллов:
+- Главный приоритет — пресекать реальные конфликты в зародыше (политику, травля, злобную агрессию, прямой рейджбайт).
+- ЖЁСТКО РАЗЛИЧАЙ ШУТКИ И АГРЕССИЮ: дружеский стёб, детские присказки (типа «у кого-то боли»), локальные мемы, ирония и подколы без злобы, когда участники смеются и не злятся — ЭТО НЕ НАРУШЕНИЕ! Если хочется отметить такой момент для наблюдения, ставь строго 3–4 балла (НИКОГДА не 7 и не 8!).
+- Обращай внимание на пометки [в ответ на @Ник: "..."] — оценивай тон ответа в контексте всего диалога.
+- Если в реальном конфликте участвуют несколько человек — перечисли ВСЕХ участников (кто начал, кто подхватил) и включи в involved_message_ids ВСЕ их конфликтные сообщения.
 - Опирайся только на правила сервера ниже. Учитывай исключения по ID канала из правил.
 - Для правил 9 и 10 обязательно сохраняй пометку [ТРЕБУЕТСЯ РЕШЕНИЕ 2 МОДЕРАТОРОВ] в violated_rule.
-- Шкала confidence (от 1 до 10):
-  - 3–6: лёгкий подкол, намёк на пассивную агрессию, неоднозначная шутка или малейший риск спора (отправится модераторам без пинга).
-  - 7–8: явное нарушение, разжигание конфликта или обидная провокация (отправится с пингом).
-  - 9–10: однозначное грубое нарушение (прямые оскорбления, политика, скам, экстремизм).
+- Жёсткая шкала confidence (от 1 до 10) — НЕ ЗАВЫШАЙ БАЛЛЫ:
+  - 3–4: безобидная шутка, присказка, дружеский подкол или ирония без негатива (уйдёт в тихий лог без пинга).
+  - 5–7: сомнительный спор, пассивная агрессия или неосознанная провокация, где ещё нет прямых оскорблений, но есть риск ссоры (уйдёт в тихий лог без пинга).
+  - 8: явное нарушение, злобная травля, разжигание политического срача или серьёзная провокация (сработает ПИНГ модераторов).
+  - 9–10: однозначное грубое нарушение (прямые матерные оскорбления личности, экстремизм, скам, доксинг, NSFW).
 
 ФОРМАТ ОТВЕТА — СТРОГО ВАЛИДНЫЙ JSON БЕЗ MARKDOWN И ЛИШНЕГО ТЕКСТА:
 {
@@ -165,7 +178,7 @@ _PROMPT_TEMPLATE = """\
       "conflict_stage": "Спорный момент (без пинга)" | "Зарождается (нужно остудить)" | "Активный конфликт" | "Прямое нарушение правила",
       "confidence": число от 3 до 10,
       "reason": "2-3 предложения на русском: кто с кем конфликтует/подкалывает, кто зачинщик и в чём суть",
-      "suggested_punishment": "рекомендация для JuniperBot по каждому участнику (для спорных моментов и начинающихся споров — 'Наблюдение / Словесное предупреждение')"
+      "suggested_punishment": "рекомендация для JuniperBot по каждому участнику (для 3-7 баллов — 'Наблюдение / Словесное предупреждение')"
     }
   ]
 }
@@ -176,6 +189,7 @@ _PROMPT_TEMPLATE = """\
 """
 
 SYSTEM_PROMPT: str = ""
+
 
 def load_rules() -> str:
     """Перечитать rules.txt и заново собрать SYSTEM_PROMPT."""
@@ -194,5 +208,6 @@ def load_rules() -> str:
 
     SYSTEM_PROMPT = _PROMPT_TEMPLATE.replace("{rules}", rules)
     return SYSTEM_PROMPT
+
 
 load_rules()
