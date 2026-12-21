@@ -38,13 +38,16 @@ def _parse_id_list(name: str, raw: str) -> list[int]:
     return [_parse_int(name, part) for part in parts]
 
 DISCORD_TOKEN: str = _require_env("DISCORD_TOKEN")
-GEMINI_API_KEYS: list[str] = [
-    k.strip()
-    for k in (os.getenv("GEMINI_API_KEYS", "") or os.getenv("GEMINI_API_KEY", "")).split(",")
-    if k.strip()
+
+# Читаем список ключей Groq (через запятую) или одиночный GROQ_API_KEY
+_raw_groq = os.getenv("GROQ_API_KEYS", "") or os.getenv("GROQ_API_KEY", "")
+GROQ_API_KEYS: list[str] = [
+    k.strip().strip("\"'")
+    for k in _raw_groq.split(",")
+    if k.strip().strip("\"'")
 ]
-if not GEMINI_API_KEYS:
-    raise RuntimeError("Не заданы ключи Gemini. Укажите GEMINI_API_KEYS=key1,key2 в файле .env.")
+if not GROQ_API_KEYS:
+    raise RuntimeError("Не заданы ключи Groq. Укажите GROQ_API_KEYS=gsk_... в переменных окружения.")
 
 MOD_USER_IDS: list[int] = _parse_id_list("MOD_USER_IDS", _require_env("MOD_USER_IDS"))
 
@@ -70,7 +73,7 @@ IGNORED_CHANNEL_IDS: set[int] = {
     1268710233467912303,
 }
 
-# ID ролей, сообщения которых бот ПОЛНОСТЬЮ игнорирует (помимо тех, у кого есть manage_messages)
+# ID ролей, сообщения которых бот ПОЛНОСТЬЮ игнорирует
 IGNORED_ROLE_IDS: set[int] = {
     1268939285630025759,
 }
@@ -78,7 +81,6 @@ IGNORED_ROLE_IDS: set[int] = {
 # ID каналов, где РАЗРЕШЕНО публиковать ссылки на другие Discord-серверы
 ALLOWED_INVITE_CHANNEL_IDS: set[int] = {
     # Впиши сюда ID разрешённых каналов через запятую, если понадобятся:
-    # 123456789012345678,
 }
 
 def set_mod_channel_id(new_channel_id: int) -> None:
@@ -92,7 +94,7 @@ def set_mod_channel_id(new_channel_id: int) -> None:
         encoding="utf-8",
     )
 
-# --- Настройки фильтрации и экономии лимитов Gemini API ---
+# --- Настройки фильтрации и экономии лимитов Groq API ---
 MIN_MESSAGE_LENGTH: int = 3
 COMMAND_PREFIXES: tuple[str, ...] = ("!", "?", ".", "-", "$", "%", "&")
 BATCH_SIZE: int = 8
@@ -101,8 +103,8 @@ CONTEXT_HISTORY_SIZE: int = 10
 CONFIDENCE_THRESHOLD: int = 7
 ALERT_COOLDOWN_SEC: int = 45
 
-# Актуальные модели 3-го поколения (автопереключение при ошибках 429, 404 и 503)
-GEMINI_MODELS: list[str] = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+# Основная и резервная модели Groq (отлично понимают русский язык и сленг)
+GROQ_MODELS: list[str] = ["llama-3.3-70b-versatile", "qwen/qwen3-32b", "llama-3.1-8b-instant"]
 
 _PROMPT_TEMPLATE = """\
 Ты — помощник модерации Discord. Ты не наказываешь участников и ничего не удаляешь.
@@ -114,9 +116,21 @@ _PROMPT_TEMPLATE = """\
 - Опирайся только на правила сервера ниже. Учитывай исключения по ID канала из правил.
 - Игнорируй дружеские шутки без негатива и обычный эмоциональный капс.
 - Для правил 9 и 10 обязательно сохраняй пометку [ТРЕБУЕТСЯ РЕШЕНИЕ 2 МОДЕРАТОРОВ] в violated_rule.
-- reason — 2–3 предложения на русском: разбери картину целиком — кто с кем конфликтует, кто зачинщик и как развивался спор.
-- suggested_punishment — укажи рекомендацию по каждому участнику конфликта (например: «Зачинщику @Ник — варн, остальным — словесное предупреждение» или «Всем участникам спора — словесное предупреждение»).
-- confidence — целое число от 1 до 10 (7–8: явное нарушение/накал конфликта, 9–10: однозначное грубое нарушение).
+
+ФОРМАТ ОТВЕТА — СТРОГО ВАЛИДНЫЙ JSON БЕЗ MARKDOWN И ЛИШНЕГО ТЕКСТА:
+{
+  "incidents": [
+    {
+      "involved_message_ids": ["id1", "id2"],
+      "violated_rule": "пункт из rules.txt",
+      "conflict_stage": "Зарождается (нужно остудить)" | "Активный конфликт" | "Прямое нарушение правила",
+      "confidence": число от 1 до 10,
+      "reason": "2-3 предложения на русском: кто с кем конфликтует, кто зачинщик и в чём суть",
+      "suggested_punishment": "рекомендация для JuniperBot по каждому участнику (для начинающихся споров и ФИО — 'Словесное предупреждение (остудить чат)')"
+    }
+  ]
+}
+Если нарушений нет, верни строго: {"incidents": []}
 
 Правила сервера (источник: rules.txt):
 {rules}
