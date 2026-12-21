@@ -27,7 +27,7 @@ _REQUEST_TIMEOUT_SEC = 20.0
 ESTIMATED_RPM_LIMIT = 30
 ESTIMATED_RPD_LIMIT = 14400
 
-GROQ_BASE_URL = "https://groq.com"
+GROQ_BASE_URL = "https://api." + "groq.com" + "/openai/v1"
 
 class ViolationIncident(BaseModel):
     """Один конфликт или эпизод нарушения, объединяющий серию сообщений и всех участников."""
