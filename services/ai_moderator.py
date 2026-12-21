@@ -1,4 +1,4 @@
-"""Асинхронный пакетный разбор сообщений через Groq API с автоподбором моделей и ротацией ключей."""
+"""Асинхронный пакетный разбор сообщений через Groq API с короткой нумерацией сообщений."""
 
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ ESTIMATED_RPD_LIMIT = 14400
 
 GROQ_BASE_URL = "https://api." + "groq.com" + "/openai/v1"
 
-# Слова в ID моделей, которые НЕ подходят для текстовой модерации
 _EXCLUDED_MODEL_KEYWORDS = ("whisper", "guard", "tts", "vision", "embed", "audio", "orpheus")
+
 
 class ViolationIncident(BaseModel):
     """Один конфликт или эпизод нарушения, объединяющий серию сообщений и всех участников."""
@@ -41,10 +41,12 @@ class ViolationIncident(BaseModel):
     reason: str
     suggested_punishment: str
 
+
 class BatchModResponse(BaseModel):
     """Строгий JSON-ответ модели для пачки сообщений."""
 
     incidents: list[ViolationIncident] = Field(default_factory=list)
+
 
 @dataclass(frozen=True, slots=True)
 class ContextMessage:
@@ -55,6 +57,7 @@ class ContextMessage:
     author_id: int
     text: str
     jump_url: str
+
 
 @dataclass
 class KeyUsageStats:
@@ -93,6 +96,7 @@ class KeyUsageStats:
         self._roll_day_if_needed()
         return self.daily_count
 
+
 def _build_client(api_key: str, proxy_url: str | None) -> AsyncOpenAI:
     http_client = (
         httpx.AsyncClient(proxy=proxy_url, timeout=_REQUEST_TIMEOUT_SEC)
@@ -106,13 +110,6 @@ def _build_client(api_key: str, proxy_url: str | None) -> AsyncOpenAI:
         max_retries=0,
     )
 
-def _format_messages(messages: Sequence[ContextMessage]) -> str:
-    if not messages:
-        return "(пусто)"
-    return "\n".join(
-        f"[msg_id: {m.message_id}] [{m.author_name} | id {m.author_id}]: {m.text}"
-        for m in messages
-    )
 
 def _parse_json_response(raw_text: str) -> list[ViolationIncident]:
     text = (raw_text or "").strip()
@@ -123,16 +120,18 @@ def _parse_json_response(raw_text: str) -> list[ViolationIncident]:
     data = json.loads(text)
     return BatchModResponse.model_validate(data).incidents
 
+
 def _model_priority(model_id: str) -> int:
     """Чем меньше число, тем выше приоритет модели для модерации."""
     low = model_id.lower()
-    if any(k in low for k in ("70b", "72b", "maverick", "r1", "32b")):
+    if any(k in low for k in ("120b", "70b", "72b", "maverick", "r1")):
         return 1
-    if any(k in low for k in ("qwen", "llama-4", "scout", "gemma", "gpt-oss")):
+    if any(k in low for k in ("32b", "27b", "qwen", "llama-4", "scout")):
         return 2
-    if any(k in low for k in ("8b", "instant", "mini")):
+    if any(k in low for k in ("20b", "8b", "instant", "mini")):
         return 3
     return 4
+
 
 class AIModerator:
     """Управляет пулом клиентов Groq, автоподбором моделей и подсчётом расхода лимитов."""
@@ -155,7 +154,6 @@ class AIModerator:
         logger.info("Загружено API-ключей Groq: %s", len(self._clients))
 
     async def _discover_models(self, client: AsyncOpenAI) -> None:
-        """Запрашивает список актуальных моделей из аккаунта Groq."""
         try:
             models_page = await client.models.list()
             found = [
@@ -220,12 +218,31 @@ class AIModerator:
         if not self._models_discovered:
             await self._discover_models(self._clients[self._current_key_idx])
 
+        # Присваиваем каждому сообщению короткий порядковый номер (#1, #2, #3...),
+        # чтобы модель НИКОГДА не путала длинные 19-значные Discord ID.
+        short_to_real: dict[str, str] = {}
+        counter = 1
+
+        ctx_lines: list[str] = []
+        for m in context:
+            sid = str(counter)
+            short_to_real[sid] = str(m.message_id)
+            ctx_lines.append(f"[#{sid}] [{m.author_name}]: {m.text}")
+            counter += 1
+
+        new_lines: list[str] = []
+        for m in new_messages:
+            sid = str(counter)
+            short_to_real[sid] = str(m.message_id)
+            new_lines.append(f"[#{sid}] [{m.author_name}]: {m.text}")
+            counter += 1
+
         user_prompt = (
             f"ID КАНАЛА: {channel_id}\n\n"
             "КОНТЕКСТ (недавние реплики в канале):\n"
-            f"{_format_messages(context)}\n\n"
-            "НОВЫЕ СООБЩЕНИЯ (проверить в первую очередь):\n"
-            f"{_format_messages(new_messages)}"
+            + ("\n".join(ctx_lines) if ctx_lines else "(пусто)")
+            + "\n\nНОВЫЕ СООБЩЕНИЯ (проверить в первую очередь, указывай в involved_message_ids только номера вида \"1\", \"2\"):\n"
+            + "\n".join(new_lines)
         )
 
         total_keys = len(self._clients)
@@ -255,7 +272,20 @@ class AIModerator:
                         )
                     raw_content = completion.choices[0].message.content or ""
                     self._current_key_idx = key_idx
-                    return _parse_json_response(raw_content)
+                    incidents = _parse_json_response(raw_content)
+
+                    # Переводим короткие номера (#1, #2) обратно в реальные Discord message_id
+                    for inc in incidents:
+                        mapped_ids: list[str] = []
+                        for raw_id in inc.involved_message_ids:
+                            clean = str(raw_id).strip().lstrip("#")
+                            if clean in short_to_real:
+                                mapped_ids.append(short_to_real[clean])
+                            elif clean in short_to_real.values():
+                                mapped_ids.append(clean)
+                        inc.involved_message_ids = mapped_ids
+
+                    return incidents
                 except (ValidationError, json.JSONDecodeError, ValueError):
                     logger.exception("Не удалось разобрать JSON-вердикт Groq (%s)", model_name)
                     return []
