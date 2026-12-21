@@ -1,4 +1,4 @@
-"""Слушает чат, собирает серию сообщений конфликта, учитывает недавние нарушения и пингует модераторов."""
+"""Слушает чат, собирает серию сообщений конфликта, учитывает реплаи/рецидивы и уведомляет модераторов."""
 
 from __future__ import annotations
 
@@ -22,17 +22,13 @@ logger = logging.getLogger(__name__)
 _DESCRIPTION_LIMIT = 3800
 _FIELD_LIMIT = 1024
 _CONTEXT_LINE_LIMIT = 450
-
-# Сколько времени (в секундах) бот помнит прошлые репорты на участника (30 минут)
 _RECIDIVISM_WINDOW_SEC = 1800
-
 
 def _clip(text: str, limit: int) -> str:
     cleaned = text.strip()
     if len(cleaned) <= limit:
         return cleaned or "—"
     return cleaned[: limit - 1] + "…"
-
 
 def _is_ignored_channel(channel: discord.abc.Messageable) -> bool:
     channel_id = getattr(channel, "id", None)
@@ -41,9 +37,7 @@ def _is_ignored_channel(channel: discord.abc.Messageable) -> bool:
     parent_id = getattr(channel, "parent_id", None)
     return parent_id in config.IGNORED_CHANNEL_IDS
 
-
 def _is_ignored_member(author: discord.abc.User) -> bool:
-    """Проверяет, является ли автор модератором или носителем роли-исключения."""
     if not isinstance(author, discord.Member):
         return False
     if author.guild_permissions.manage_messages:
@@ -52,26 +46,74 @@ def _is_ignored_member(author: discord.abc.User) -> bool:
         return True
     return False
 
-
 def _is_mod_admin(user: discord.abc.User) -> bool:
     if user.id in config.MOD_USER_IDS:
         return True
     return isinstance(user, discord.Member) and user.guild_permissions.administrator
 
-
 def _is_bot_command(text: str) -> bool:
-    """Проверяет, является ли сообщение командой бота (префикс + сразу буква без пробела)."""
     return len(text) > 1 and text[0] in config.COMMAND_PREFIXES and text[1].isalpha()
 
+class AlertControlView(discord.ui.View):
+    """Постоянные кнопки управления уведомлениями под карточками отчётов."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+        self._sync_button_labels()
+
+    def _sync_button_labels(self) -> None:
+        if config.ALERTS_MODE == "silent":
+            self.toggle_silent_btn.label = "🔔 Вернуть пинги всем"
+            self.toggle_silent_btn.style = discord.ButtonStyle.success
+        else:
+            self.toggle_silent_btn.label = "🔕 Тихий режим (без пингов)"
+            self.toggle_silent_btn.style = discord.ButtonStyle.secondary
+
+    @discord.ui.button(
+        label="🔕 Тихий режим (без пингов)",
+        style=discord.ButtonStyle.secondary,
+        custom_id="mod_watcher:toggle_silent",
+    )
+    async def toggle_silent_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not _is_mod_admin(interaction.user):
+            await interaction.response.send_message("Кнопка доступна только модераторам.", ephemeral=True)
+            return
+
+        new_mode = "all" if config.ALERTS_MODE == "silent" else "silent"
+        config.set_alerts_mode(new_mode)
+        self._sync_button_labels()
+
+        msg = (
+            "🔕 **Тихий режим включён:** карточки продолжат приходить в канал, но **без пингов**."
+            if new_mode == "silent"
+            else "🔔 **Обычный режим включён:** бот снова будет **пинговать** при серьёзных нарушениях."
+        )
+        await interaction.response.edit_message(view=self)
+        await interaction.followup.send(msg, ephemeral=True)
+
+    @discord.ui.button(
+        label="👤 Не пинговать меня",
+        style=discord.ButtonStyle.secondary,
+        custom_id="mod_watcher:toggle_personal_mute",
+    )
+    async def toggle_personal_mute_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not _is_mod_admin(interaction.user):
+            await interaction.response.send_message("Кнопка доступна только модераторам.", ephemeral=True)
+            return
+
+        is_muted = config.toggle_user_mute(interaction.user.id)
+        msg = (
+            "🔇 Пинги **лично для тебя отключены** (второй модератор продолжит получать пинги). Нажми ещё раз или пропиши `/notifications`, чтобы вернуть."
+            if is_muted
+            else "🔊 Пинги **лично для тебя снова включены**!"
+        )
+        await interaction.response.send_message(msg, ephemeral=True)
 
 @dataclass(frozen=True, slots=True)
 class PastOffense:
-    """Запись о недавнем репорте на участника в мод-канале."""
-
     timestamp: float
     rule: str
     report_jump_url: str
-
 
 @dataclass
 class ChannelBuffer:
@@ -82,7 +124,6 @@ class ChannelBuffer:
     first_pending_ts: float = 0.0
     last_alert_ts: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
 
 class ModerationWatcher(commands.Cog):
     """Предфильтр сообщений, пакетный буфер контекста, память рецидивов и репорты в мод-канал."""
@@ -96,6 +137,10 @@ class ModerationWatcher(commands.Cog):
         self._recent_offenses: dict[int, list[PastOffense]] = {}
         self.flush_batches_task.start()
 
+    async def cog_load(self) -> None:
+        # Регистрируем постоянные кнопки, чтобы они работали даже после перезапуска бота
+        self.bot.add_view(AlertControlView())
+
     async def cog_unload(self) -> None:
         self.flush_batches_task.cancel()
         await self.ai.aclose()
@@ -107,11 +152,18 @@ class ModerationWatcher(commands.Cog):
 
     @staticmethod
     def _to_context_msg(message: discord.Message) -> ContextMessage:
+        base_text = _clip(message.clean_content, _CONTEXT_LINE_LIMIT)
+
+        if message.reference and isinstance(message.reference.resolved, discord.Message):
+            ref_msg = message.reference.resolved
+            ref_snippet = _clip(ref_msg.clean_content, 120)
+            base_text = f'(в ответ на @{ref_msg.author.display_name}: "{ref_snippet}") {base_text}'
+
         return ContextMessage(
             message_id=message.id,
             author_name=message.author.display_name,
             author_id=message.author.id,
-            text=_clip(message.clean_content, _CONTEXT_LINE_LIMIT),
+            text=base_text,
             jump_url=message.jump_url,
         )
 
@@ -144,7 +196,6 @@ class ModerationWatcher(commands.Cog):
 
         text = message.clean_content.strip()
 
-        # 1. Мгновенный локальный фильтр (инвайт-ссылки, если канал не в белом списке)
         if message.channel.id not in config.ALLOWED_INVITE_CHANNEL_IDS:
             instant = check_instant_violation(text)
             if instant is not None:
@@ -161,7 +212,6 @@ class ModerationWatcher(commands.Cog):
                 await self._send_report(message.channel, message.created_at, [ctx_msg], incident)
                 return
 
-        # 2. Добавляем в пачку канала
         buf = self._get_buffer(message.channel.id)
         async with buf.lock:
             if not buf.pending:
@@ -169,7 +219,6 @@ class ModerationWatcher(commands.Cog):
             buf.pending.append(message)
             should_flush = has_urgent_triggers(text) or len(buf.pending) >= config.BATCH_SIZE
 
-        # 3. Если есть срочный триггер конфликта или набралась полная пачка — проверяем сразу
         if should_flush:
             await self._process_channel_batch(message.channel.id, force=True)
 
@@ -233,9 +282,9 @@ class ModerationWatcher(commands.Cog):
         reported_set = set(self._reported_msg_ids)
 
         for incident in incidents:
-            if incident.confidence < config.CONFIDENCE_THRESHOLD:
+            if incident.confidence < config.LOG_ONLY_THRESHOLD:
                 logger.info(
-                    "Эпизод ниже порога: confidence=%s rule=%s",
+                    "Эпизод ниже порога лога: confidence=%s rule=%s",
                     incident.confidence,
                     incident.violated_rule,
                 )
@@ -254,17 +303,27 @@ class ModerationWatcher(commands.Cog):
                 if not involved_series:
                     continue
 
+            should_ping = incident.confidence >= config.PING_THRESHOLD
             is_critical = any(
                 tag in incident.violated_rule.upper()
                 for tag in ("ЭКСТРЕМИЗМ", "СКАМ", "ДОКСИНГ", "АМОРАЛЬНЫЙ")
             )
-            if not is_critical and (now - buf.last_alert_ts) < config.ALERT_COOLDOWN_SEC:
-                continue
 
-            buf.last_alert_ts = now
+            if should_ping and not is_critical and (now - buf.last_alert_ts) < config.ALERT_COOLDOWN_SEC:
+                should_ping = False
+
+            if should_ping:
+                buf.last_alert_ts = now
+
             target_channel = pending_msgs[-1].channel
             created_at = pending_msgs[-1].created_at
-            await self._send_report(target_channel, created_at, involved_series, incident)
+            await self._send_report(
+                target_channel,
+                created_at,
+                involved_series,
+                incident,
+                with_ping=should_ping,
+            )
 
     @tasks.loop(seconds=5)
     async def flush_batches_task(self) -> None:
@@ -283,7 +342,16 @@ class ModerationWatcher(commands.Cog):
         timestamp,
         series: list[ContextMessage],
         incident: ViolationIncident,
+        with_ping: bool = True,
     ) -> None:
+        # Если уведомления полностью выключены — не отправляем карточку в канал
+        if config.ALERTS_MODE == "off":
+            logger.info("Отчёт пропущен: уведомления выключены (ALERTS_MODE=off).")
+            return
+
+        if config.ALERTS_MODE == "silent":
+            with_ping = False
+
         mod_channel = self.bot.get_channel(config.MOD_CHANNEL_ID)
         if mod_channel is None:
             try:
@@ -299,16 +367,29 @@ class ModerationWatcher(commands.Cog):
         unique_user_ids = list(dict.fromkeys(m.author_id for m in series))
         recent_offenses = self._get_recent_offenses_for_users(unique_user_ids)
 
-        mentions = " ".join(f"<@{user_id}>" for user_id in config.MOD_USER_IDS)
-        allowed_mentions = discord.AllowedMentions(
-            everyone=False,
-            roles=False,
-            users=[discord.Object(id=user_id) for user_id in config.MOD_USER_IDS],
-        )
-        embed = self._build_embed(source_channel, timestamp, series, incident, recent_offenses)
+        active_ping_ids = [uid for uid in config.MOD_USER_IDS if uid not in config.MUTED_USER_IDS]
+
+        if with_ping and active_ping_ids:
+            mentions = " ".join(f"<@{user_id}>" for user_id in active_ping_ids)
+            allowed_mentions = discord.AllowedMentions(
+                everyone=False,
+                roles=False,
+                users=[discord.Object(id=user_id) for user_id in active_ping_ids],
+            )
+        else:
+            mentions = None
+            allowed_mentions = discord.AllowedMentions.none()
+            with_ping = False
+
+        embed = self._build_embed(source_channel, timestamp, series, incident, recent_offenses, with_ping)
 
         try:
-            sent_report = await mod_channel.send(content=mentions, embed=embed, allowed_mentions=allowed_mentions)
+            sent_report = await mod_channel.send(
+                content=mentions,
+                embed=embed,
+                allowed_mentions=allowed_mentions,
+                view=AlertControlView(),
+            )
         except discord.HTTPException:
             logger.exception("Не удалось отправить репорт по инциденту")
             return
@@ -318,7 +399,8 @@ class ModerationWatcher(commands.Cog):
         self._record_offenses(unique_user_ids, incident.violated_rule, sent_report.jump_url)
 
         logger.info(
-            "Репорт отправлен: сообщений_в_серии=%s rule=%s confidence=%s рецидив=%s",
+            "Отчёт отправлен (пинг=%s): сообщений=%s rule=%s confidence=%s рецидив=%s",
+            with_ping,
             len(series),
             incident.violated_rule,
             incident.confidence,
@@ -332,6 +414,7 @@ class ModerationWatcher(commands.Cog):
         series: list[ContextMessage],
         incident: ViolationIncident,
         recent_offenses: dict[int, list[PastOffense]],
+        with_ping: bool,
     ) -> discord.Embed:
         unique_authors: dict[int, str] = {}
         for msg in series:
@@ -349,10 +432,20 @@ class ModerationWatcher(commands.Cog):
         ]
         transcript_block = _clip("\n\n".join(transcript_lines), _DESCRIPTION_LIMIT)
 
+        if not with_ping:
+            title = f"👀 Сомнительный момент / наблюдение ({len(series)} сообщ.)"
+            color = discord.Color.light_grey()
+        elif incident.confidence >= 9 or recent_offenses:
+            title = f"🚨 Серьёзный конфликт / нарушение ({len(series)} сообщ.)"
+            color = discord.Color.red()
+        else:
+            title = f"⚠️ Конфликт / серия нарушений ({len(series)} сообщ.)"
+            color = discord.Color.orange()
+
         embed = discord.Embed(
-            title=f"⚠️ Конфликт / серия нарушений ({len(series)} сообщ.)",
+            title=title,
             description=transcript_block,
-            color=discord.Color.red() if (incident.confidence >= 9 or recent_offenses) else discord.Color.orange(),
+            color=color,
             timestamp=timestamp,
         )
         embed.add_field(
@@ -392,8 +485,51 @@ class ModerationWatcher(commands.Cog):
             value=f"[Перейти к первому сообщению]({series[0].jump_url})",
             inline=False,
         )
-        embed.set_footer(text="Наказание автоматически не выдано. Решение принимает модератор в JuniperBot.")
+        footer_note = (
+            "Отправлено без пинга."
+            if not with_ping
+            else "Наказание автоматически не выдано. Решение принимает модератор в JuniperBot."
+        )
+        embed.set_footer(text=footer_note)
         return embed
+
+    @app_commands.command(name="notifications", description="Управление уведомлениями и пингами модерации")
+    @app_commands.describe(mode="Выберите режим работы уведомлений")
+    @app_commands.choices(
+        mode=[
+            app_commands.Choice(name="🔔 Включить всё (карточки + пинги)", value="all"),
+            app_commands.Choice(name="🔕 Тихий режим (карточки без пингов)", value="silent"),
+            app_commands.Choice(name="⏸️ Полностью выключить отчёты", value="off"),
+            app_commands.Choice(name="👤 Вкл/Выкл пинги лично для меня", value="personal"),
+        ]
+    )
+    @app_commands.guild_only()
+    async def notifications(self, interaction: discord.Interaction, mode: app_commands.Choice[str]) -> None:
+        if not _is_mod_admin(interaction.user):
+            await interaction.response.send_message(
+                "Команда доступна только администраторам и модераторам из MOD_USER_IDS.",
+                ephemeral=True,
+            )
+            return
+
+        val = mode.value
+        if val == "personal":
+            is_muted = config.toggle_user_mute(interaction.user.id)
+            text = (
+                "🔇 Личные пинги **отключены** (карточки продолжат приходить, но без упоминания тебя)."
+                if is_muted
+                else "🔊 Личные пинги **включены**!"
+            )
+        else:
+            config.set_alerts_mode(val)
+            labels = {
+                "all": "🔔 Режим уведомлений: **Включено всё** (тихие логи от 3 баллов + пинги от 7 баллов).",
+                "silent": "🔕 Режим уведомлений: **Тихий режим** (все отчёты приходят без пингов).",
+                "off": "⏸️ Режим уведомлений: **Полностью выключены** (бот продолжает следить за чатом, но не шлёт карточки в канал).",
+            }
+            text = labels[val]
+
+        await interaction.response.send_message(text, ephemeral=True)
 
     @app_commands.command(name="api_limits", description="Показать расход запросов и статус ключей Groq API")
     @app_commands.guild_only()
@@ -473,7 +609,7 @@ class ModerationWatcher(commands.Cog):
     async def reload_rules(self, interaction: discord.Interaction) -> None:
         if not _is_mod_admin(interaction.user):
             await interaction.response.send_message(
-                "Команда доступна администраторам и модераторам из MOD_USER_IDS.",
+                "Команда доступна только администраторам и модераторам из MOD_USER_IDS.",
                 ephemeral=True,
             )
             return
@@ -489,7 +625,6 @@ class ModerationWatcher(commands.Cog):
             "Правила перечитаны из `rules.txt`. Новые проверки уже используют этот текст.",
             ephemeral=True,
         )
-
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(ModerationWatcher(bot))
