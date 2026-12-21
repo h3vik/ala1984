@@ -42,6 +42,17 @@ def _is_ignored_channel(channel: discord.abc.Messageable) -> bool:
     return parent_id in config.IGNORED_CHANNEL_IDS
 
 
+def _is_ignored_member(author: discord.abc.User) -> bool:
+    """Проверяет, является ли автор модератором или носителем роли-исключения."""
+    if not isinstance(author, discord.Member):
+        return False
+    if author.guild_permissions.manage_messages:
+        return True
+    if config.IGNORED_ROLE_IDS and any(role.id in config.IGNORED_ROLE_IDS for role in author.roles):
+        return True
+    return False
+
+
 def _is_mod_admin(user: discord.abc.User) -> bool:
     if user.id in config.MOD_USER_IDS:
         return True
@@ -78,12 +89,10 @@ class ModerationWatcher(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.ai = AIModerator(config.GEMINI_API_KEYS, config.PROXY_URL)
+        self.ai = AIModerator(config.GROQ_API_KEYS, config.PROXY_URL)
         self._buffers: dict[int, ChannelBuffer] = {}
         self._local_filtered_count: int = 0
-        # Храним ID сообщений, которые уже попали в репорт, чтобы не дублировать их в следующих алертах
         self._reported_msg_ids: deque[str] = deque(maxlen=500)
-        # История недавних нарушений по user_id -> список PastOffense
         self._recent_offenses: dict[int, list[PastOffense]] = {}
         self.flush_batches_task.start()
 
@@ -107,7 +116,6 @@ class ModerationWatcher(commands.Cog):
         )
 
     def _get_recent_offenses_for_users(self, user_ids: Sequence[int]) -> dict[int, list[PastOffense]]:
-        """Возвращает недавние (за последние 30 минут) репорты по указанным участникам."""
         now = time.monotonic()
         result: dict[int, list[PastOffense]] = {}
         for uid in user_ids:
@@ -136,21 +144,22 @@ class ModerationWatcher(commands.Cog):
 
         text = message.clean_content.strip()
 
-        # 1. Мгновенный локальный фильтр (инвайт-ссылки без траты квоты ИИ)
-        instant = check_instant_violation(text)
-        if instant is not None:
-            self._local_filtered_count += 1
-            ctx_msg = self._to_context_msg(message)
-            incident = ViolationIncident(
-                involved_message_ids=[str(message.id)],
-                violated_rule=instant.violated_rule,
-                conflict_stage=instant.conflict_stage,
-                confidence=10,
-                reason=instant.reason,
-                suggested_punishment=instant.suggested_punishment,
-            )
-            await self._send_report(message.channel, message.created_at, [ctx_msg], incident)
-            return
+        # 1. Мгновенный локальный фильтр (инвайт-ссылки, если канал не в белом списке)
+        if message.channel.id not in config.ALLOWED_INVITE_CHANNEL_IDS:
+            instant = check_instant_violation(text)
+            if instant is not None:
+                self._local_filtered_count += 1
+                ctx_msg = self._to_context_msg(message)
+                incident = ViolationIncident(
+                    involved_message_ids=[str(message.id)],
+                    violated_rule=instant.violated_rule,
+                    conflict_stage=instant.conflict_stage,
+                    confidence=10,
+                    reason=instant.reason,
+                    suggested_punishment=instant.suggested_punishment,
+                )
+                await self._send_report(message.channel, message.created_at, [ctx_msg], incident)
+                return
 
         # 2. Добавляем в пачку канала
         buf = self._get_buffer(message.channel.id)
@@ -169,7 +178,7 @@ class ModerationWatcher(commands.Cog):
             return False
         if _is_ignored_channel(message.channel):
             return False
-        if isinstance(message.author, discord.Member) and message.author.guild_permissions.manage_messages:
+        if _is_ignored_member(message.author):
             return False
 
         text = message.clean_content.strip()
@@ -211,7 +220,11 @@ class ModerationWatcher(commands.Cog):
         for m in new_ctx_msgs:
             all_msgs_map[str(m.message_id)] = m
 
-        incidents = await self.ai.analyze_batch(context=context_snapshot, new_messages=new_ctx_msgs)
+        incidents = await self.ai.analyze_batch(
+            channel_id=channel_id,
+            context=context_snapshot,
+            new_messages=new_ctx_msgs,
+        )
 
         async with buf.lock:
             for item in new_ctx_msgs:
@@ -228,7 +241,6 @@ class ModerationWatcher(commands.Cog):
                 )
                 continue
 
-            # Собираем только НОВЫЕ подозрительные сообщения (исключая те, по которым уже был репорт)
             involved_series: list[ContextMessage] = []
             seen_ids: set[str] = set()
             for raw_id in incident.involved_message_ids:
@@ -238,7 +250,6 @@ class ModerationWatcher(commands.Cog):
                     seen_ids.add(clean_id)
 
             if not involved_series:
-                # Если ИИ указал только уже отрепорченные ID, берём непроверенные из новой пачки
                 involved_series = [m for m in new_ctx_msgs if str(m.message_id) not in reported_set]
                 if not involved_series:
                     continue
@@ -302,7 +313,6 @@ class ModerationWatcher(commands.Cog):
             logger.exception("Не удалось отправить репорт по инциденту")
             return
 
-        # Помечаем сообщения как отрепорченные и сохраняем ссылку на этот репорт в историю рецидивов
         for m in series:
             self._reported_msg_ids.append(str(m.message_id))
         self._record_offenses(unique_user_ids, incident.violated_rule, sent_report.jump_url)
@@ -351,12 +361,11 @@ class ModerationWatcher(commands.Cog):
             inline=False,
         )
 
-        # Если кто-то из участников уже нарушал за последние 30 минут — добавляем ссылки на прошлые репорты
         if recent_offenses:
             now = time.monotonic()
             history_lines = []
             for uid, offenses in recent_offenses.items():
-                for idx, off in enumerate(offenses[-3:], start=1):
+                for off in offenses[-3:]:
                     mins_ago = max(1, int((now - off.timestamp) // 60))
                     history_lines.append(
                         f"• <@{uid}>: **{off.rule}** ({mins_ago} мин. назад) — [прошлый репорт]({off.report_jump_url})"
@@ -386,7 +395,7 @@ class ModerationWatcher(commands.Cog):
         embed.set_footer(text="Наказание автоматически не выдано. Решение принимает модератор в JuniperBot.")
         return embed
 
-    @app_commands.command(name="api_limits", description="Показать расход запросов и статус ключей Gemini API")
+    @app_commands.command(name="api_limits", description="Показать расход запросов и статус ключей Groq API")
     @app_commands.guild_only()
     async def api_limits(self, interaction: discord.Interaction) -> None:
         if not _is_mod_admin(interaction.user):
@@ -407,14 +416,14 @@ class ModerationWatcher(commands.Cog):
         )
 
         embed = discord.Embed(
-            title="📊 Статус и лимиты Gemini API",
+            title="📊 Статус и лимиты Groq API",
             description=f"**Состояние:** {status_text}\n**Модели:** `{' → '.join(report['models'])}`",
             color=discord.Color.yellow() if report["backoff_seconds_left"] > 0 else discord.Color.green(),
         )
 
         for k in report["keys"]:
             if k["is_invalid"]:
-                badge = "❌ Недействителен (400/403)"
+                badge = "❌ Недействителен (401/403)"
             elif k["is_active"]:
                 badge = "✅ Активный сейчас"
             else:
@@ -438,7 +447,7 @@ class ModerationWatcher(commands.Cog):
             ),
             inline=False,
         )
-        embed.set_footer(text="Счётчик ведётся с момента запуска бота. Сброс суточных квот Google происходит в 00:00 PT (10:00 МСК).")
+        embed.set_footer(text="Счётчик ведётся с момента запуска бота. Сброс суточных квот Groq происходит в 00:00 UTC (03:00 МСК).")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(name="set_mod_channel", description="Выбрать канал для отправки уведомлений модерации")
