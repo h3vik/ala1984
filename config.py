@@ -53,18 +53,39 @@ MOD_USER_IDS: list[int] = _parse_id_list("MOD_USER_IDS", _require_env("MOD_USER_
 _proxy_raw = os.getenv("PROXY_URL", "").strip()
 PROXY_URL: str | None = _proxy_raw or None
 
-def _load_mod_channel_id() -> int:
-    """Берёт ID мод-канала из settings.json, а если его нет — из .env."""
+def _read_settings() -> dict:
     if SETTINGS_PATH.is_file():
         try:
             data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-            if isinstance(data.get("mod_channel_id"), int):
-                return data["mod_channel_id"]
+            if isinstance(data, dict):
+                return data
         except (json.JSONDecodeError, OSError):
             pass
-    return _parse_int("MOD_CHANNEL_ID", _require_env("MOD_CHANNEL_ID"))
+    return {}
 
-MOD_CHANNEL_ID: int = _load_mod_channel_id()
+def _save_settings() -> None:
+    data = {
+        "mod_channel_id": MOD_CHANNEL_ID,
+        "alerts_mode": ALERTS_MODE,
+        "muted_user_ids": sorted(MUTED_USER_IDS),
+    }
+    SETTINGS_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+_saved = _read_settings()
+
+MOD_CHANNEL_ID: int = (
+    _saved["mod_channel_id"]
+    if isinstance(_saved.get("mod_channel_id"), int)
+    else _parse_int("MOD_CHANNEL_ID", _require_env("MOD_CHANNEL_ID"))
+)
+
+# Режимы уведомлений: "all" (с пингами), "silent" (карточки без пингов), "off" (полностью выключены)
+ALERTS_MODE: str = _saved.get("alerts_mode") if _saved.get("alerts_mode") in ("all", "silent", "off") else "all"
+
+# ID модераторов, которые временно отключили пинги лично для себя
+MUTED_USER_IDS: set[int] = {
+    int(uid) for uid in _saved.get("muted_user_ids", []) if isinstance(uid, int)
+}
 
 # Каналы (и их ветки), которые бот ПОЛНОСТЬЮ игнорирует
 IGNORED_CHANNEL_IDS: set[int] = {
@@ -83,15 +104,28 @@ ALLOWED_INVITE_CHANNEL_IDS: set[int] = {
 }
 
 def set_mod_channel_id(new_channel_id: int) -> None:
-    """Обновляет канал для алертов, добавляет его в игнор и сохраняет в settings.json."""
     global MOD_CHANNEL_ID
     IGNORED_CHANNEL_IDS.discard(MOD_CHANNEL_ID)
     MOD_CHANNEL_ID = new_channel_id
     IGNORED_CHANNEL_IDS.add(new_channel_id)
-    SETTINGS_PATH.write_text(
-        json.dumps({"mod_channel_id": new_channel_id}, indent=2),
-        encoding="utf-8",
-    )
+    _save_settings()
+
+def set_alerts_mode(new_mode: str) -> None:
+    global ALERTS_MODE
+    if new_mode in ("all", "silent", "off"):
+        ALERTS_MODE = new_mode
+        _save_settings()
+
+def toggle_user_mute(user_id: int) -> bool:
+    """Переключает личный мут пингов для модератора. Возвращает True, если пинги теперь отключены."""
+    if user_id in MUTED_USER_IDS:
+        MUTED_USER_IDS.remove(user_id)
+        is_muted = False
+    else:
+        MUTED_USER_IDS.add(user_id)
+        is_muted = True
+    _save_settings()
+    return is_muted
 
 # --- Настройки фильтрации и экономии лимитов Groq API ---
 MIN_MESSAGE_LENGTH: int = 3
